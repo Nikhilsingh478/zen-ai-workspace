@@ -1,15 +1,14 @@
 """
-JARVIS local TTS sidecar — Chatterbox (Resemble AI, MIT licence).
-https://github.com/resemble-ai/chatterbox
+JARVIS local TTS sidecar — Kokoro-82M (kokoro-onnx, Apache-2.0).
+https://github.com/thewh1teagle/kokoro-onnx
 
-Loads the model once at startup and serves speech for the JARVIS web app:
+Loads the ONNX model once at startup and serves fast, low-latency speech
+for the JARVIS web app:
 
-    GET  /health  -> {"status": "ready", "model": ..., "device": ..., "sample_rate": ...}
-    POST /tts     -> audio/wav   body: {"text": "...", optional per-request overrides}
+    GET  /health  -> {"status": "ready", "model": "kokoro-v1.0", "voice": ..., "sample_rate": 24000}
+    POST /tts     -> audio/wav   body: {"text": "...", "voice": optional, "speed": optional, "lang": optional}
 
-All settings come from environment variables (see README.md). Generation runs
-on a worker thread behind a lock: the GPU model is not re-entrant, and the
-event loop stays free to answer /health while a sentence is being generated.
+All settings come from environment variables (see README.md).
 """
 
 from __future__ import annotations
@@ -18,17 +17,20 @@ import asyncio
 import io
 import logging
 import os
+import shutil
+import subprocess
 import threading
 import time
+import urllib.request
 import wave
 from contextlib import asynccontextmanager
 from typing import Optional
 
 import numpy as np
-import torch
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from kokoro_onnx import Kokoro
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -45,127 +47,147 @@ def _env_float(name: str, default: float) -> float:
 
 # ─── Configuration ────────────────────────────────────────────────────────────
 
-MODEL_NAME = os.environ.get("CHATTERBOX_MODEL", "turbo").lower()  # turbo | original
-DEVICE_PREF = os.environ.get("CHATTERBOX_DEVICE", "auto").lower()  # auto | cuda | cpu
-VOICE_PATH = os.environ.get("CHATTERBOX_VOICE", "").strip()  # optional reference clip (>5s) for cloning
-HOST = os.environ.get("CHATTERBOX_HOST", "127.0.0.1")
-PORT = int(os.environ.get("CHATTERBOX_PORT", "8765"))
-MAX_CHARS = int(os.environ.get("CHATTERBOX_MAX_CHARS", "600"))
+VOICE = os.environ.get("KOKORO_VOICE", "bm_george").strip() or "bm_george"
+SPEED = _env_float("KOKORO_SPEED", 1.0)
+LANG = os.environ.get("KOKORO_LANG", "en-gb").strip() or "en-gb"
+DEVICE_PREF = os.environ.get("KOKORO_DEVICE", "auto").strip().lower() or "auto"  # auto | cuda | cpu
+HOST = os.environ.get("KOKORO_HOST", "127.0.0.1").strip() or "127.0.0.1"
+PORT = int(os.environ.get("KOKORO_PORT", "8765"))
+MAX_CHARS = int(os.environ.get("KOKORO_MAX_CHARS", "1000"))
+MODEL_DIR = os.environ.get(
+    "KOKORO_MODEL_DIR",
+    os.path.join(os.path.expanduser("~"), ".cache", "jarvis-kokoro"),
+).strip()
+
 # Browser origins allowed to call the server. Default: any localhost port.
 ALLOWED_ORIGIN_REGEX = os.environ.get(
-    "CHATTERBOX_ALLOWED_ORIGIN_REGEX", r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+    "KOKORO_ALLOWED_ORIGIN_REGEX",
+    r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
 )
 
-DEFAULTS = {
-    # Turbo sampling controls
-    "temperature": _env_float("CHATTERBOX_TEMPERATURE", 0.8),
-    "top_p": _env_float("CHATTERBOX_TOP_P", 0.95),
-    "top_k": int(_env_float("CHATTERBOX_TOP_K", 1000)),
-    "repetition_penalty": _env_float("CHATTERBOX_REPETITION_PENALTY", 1.2),
-    # Original-model expressiveness controls (ignored by Turbo)
-    "exaggeration": _env_float("CHATTERBOX_EXAGGERATION", 0.5),
-    "cfg_weight": _env_float("CHATTERBOX_CFG_WEIGHT", 0.5),
-}
+MODEL_FILE = "kokoro-v1.0.onnx"
+VOICES_FILE = "voices-v1.0.bin"
+RELEASE_BASE = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
+
+
+def _ensure_model_files(model_dir: str) -> tuple[str, str]:
+    """Ensure kokoro-v1.0.onnx and voices-v1.0.bin exist locally, downloading if missing."""
+    os.makedirs(model_dir, exist_ok=True)
+    model_path = os.path.join(model_dir, MODEL_FILE)
+    voices_path = os.path.join(model_dir, VOICES_FILE)
+
+    for filename, dest in ((MODEL_FILE, model_path), (VOICES_FILE, voices_path)):
+        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+            continue
+        url = f"{RELEASE_BASE}/{filename}"
+        tmp_dest = f"{dest}.part"
+        log.info("Downloading %s -> %s ...", url, dest)
+        curl = shutil.which("curl.exe") or shutil.which("curl")
+        if curl:
+            subprocess.run(
+                [curl, "-fL", "-C", "-", "--retry", "5", "--retry-delay", "2", "-o", tmp_dest, url],
+                check=True,
+            )
+        else:
+            urllib.request.urlretrieve(url, tmp_dest)
+        os.replace(tmp_dest, dest)
+        log.info("Downloaded %s (%.1f MB)", filename, os.path.getsize(dest) / (1024 * 1024))
+
+    return model_path, voices_path
+
+
+def _configure_onnx_provider() -> str:
+    """Expose bundled CUDA 12 DLLs (from PyTorch) and select the ONNX execution provider."""
+    if DEVICE_PREF == "cpu":
+        os.environ["ONNX_PROVIDER"] = "CPUExecutionProvider"
+        return "CPUExecutionProvider"
+
+    try:
+        import torch
+
+        torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+        if os.path.isdir(torch_lib):
+            if hasattr(os, "add_dll_directory"):
+                os.add_dll_directory(torch_lib)
+            os.environ["PATH"] = torch_lib + os.pathsep + os.environ.get("PATH", "")
+    except Exception:
+        pass
+
+    try:
+        import onnxruntime as ort
+
+        if "CUDAExecutionProvider" in ort.get_available_providers():
+            os.environ["ONNX_PROVIDER"] = "CUDAExecutionProvider"
+            return "CUDAExecutionProvider"
+    except Exception:
+        pass
+
+    if DEVICE_PREF == "cuda":
+        log.warning("KOKORO_DEVICE=cuda requested but CUDAExecutionProvider is unavailable; falling back to CPU")
+    os.environ["ONNX_PROVIDER"] = "CPUExecutionProvider"
+    return "CPUExecutionProvider"
 
 
 # ─── Model ────────────────────────────────────────────────────────────────────
 
-# Files ChatterboxTurboTTS.from_local actually reads.
-TURBO_FILES = ("ve.safetensors", "t3_turbo_v1.safetensors", "s3gen_meanflow.safetensors", "tokenizer_config.json")
-
-
-def _cached_turbo_dir() -> Optional[str]:
-    """Path of a downloaded Turbo snapshot that has every file the loader needs, else None."""
-    hf_home = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
-    snapshots = os.path.join(hf_home, "hub", "models--ResembleAI--chatterbox-turbo", "snapshots")
-    if not os.path.isdir(snapshots):
-        return None
-    for name in sorted(os.listdir(snapshots), reverse=True):
-        path = os.path.join(snapshots, name)
-        if all(os.path.isfile(os.path.join(path, f)) for f in TURBO_FILES):
-            return path
-    return None
 
 class Engine:
     def __init__(self) -> None:
-        self.model = None
-        self.device = "cpu"
+        self.model: Optional[Kokoro] = None
+        self.provider: str = "CPUExecutionProvider"
         self.sample_rate = 24000
         self.error: Optional[str] = None
         self.lock = threading.Lock()
 
     def load(self) -> None:
-        if DEVICE_PREF == "auto":
-            self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        else:
-            self.device = DEVICE_PREF
-        log.info("Loading Chatterbox %s on %s ...", MODEL_NAME, self.device)
         started = time.perf_counter()
+        self.provider = _configure_onnx_provider()
+        model_path, voices_path = _ensure_model_files(MODEL_DIR)
+        log.info("Loading Kokoro-82M from %s (provider=%s) ...", MODEL_DIR, self.provider)
+        self.model = Kokoro(model_path, voices_path)
+        active = self.model.sess.get_providers()
+        if active:
+            self.provider = active[0]
+        log.info("Kokoro loaded in %.2fs (provider=%s, voice=%s, lang=%s)", time.perf_counter() - started, self.provider, VOICE, LANG)
 
-        if MODEL_NAME == "turbo":
-            from chatterbox.tts_turbo import ChatterboxTurboTTS
-
-            local_dir = _cached_turbo_dir()
-            if local_dir:
-                # Load straight from disk: no network, and works even though
-                # the unused s3gen.safetensors was removed to save 1 GB.
-                log.info("Using cached model files in %s", local_dir)
-                self.model = ChatterboxTurboTTS.from_local(local_dir, self.device)
-            else:
-                self.model = ChatterboxTurboTTS.from_pretrained(device=self.device)
-        elif MODEL_NAME == "original":
-            from chatterbox.tts import ChatterboxTTS
-
-            self.model = ChatterboxTTS.from_pretrained(device=self.device)
-        else:
-            raise ValueError(f"Unknown CHATTERBOX_MODEL '{MODEL_NAME}' (use turbo or original)")
-
-        self.sample_rate = int(self.model.sr)
-
-        # Voice cloning: prepare the reference clip ONCE, so every request
-        # reuses the cached conditionals instead of re-encoding the clip.
-        if VOICE_PATH:
-            if not os.path.isfile(VOICE_PATH):
-                raise FileNotFoundError(f"CHATTERBOX_VOICE not found: {VOICE_PATH}")
-            log.info("Preparing reference voice from %s", VOICE_PATH)
-            if MODEL_NAME == "original":
-                self.model.prepare_conditionals(VOICE_PATH, exaggeration=DEFAULTS["exaggeration"])
-            else:
-                self.model.prepare_conditionals(VOICE_PATH)
-        elif getattr(self.model, "conds", None) is None:
-            raise RuntimeError("This checkpoint has no built-in voice — set CHATTERBOX_VOICE to a >5s reference clip")
-
-        log.info("Model loaded in %.1fs (sample rate %d)", time.perf_counter() - started, self.sample_rate)
-
-        # Warm-up: the first generation compiles CUDA kernels and is much slower.
+        # Warm-up: compiles CUDA kernels / ONNX graph once at startup.
         started = time.perf_counter()
-        self.synthesize("JARVIS online.", {})
-        log.info("Warm-up done in %.1fs", time.perf_counter() - started)
+        self.synthesize("JARVIS online.")
+        log.info("Warm-up done in %.2fs", time.perf_counter() - started)
 
-    def synthesize(self, text: str, overrides: dict) -> bytes:
-        opts = {**DEFAULTS, **{k: v for k, v in overrides.items() if v is not None}}
-        with self.lock, torch.inference_mode():
-            if MODEL_NAME == "original":
-                wav = self.model.generate(
-                    text,
-                    exaggeration=opts["exaggeration"],
-                    cfg_weight=opts["cfg_weight"],
-                    temperature=opts["temperature"],
-                )
-            else:
-                wav = self.model.generate(
-                    text,
-                    temperature=opts["temperature"],
-                    top_p=opts["top_p"],
-                    top_k=opts["top_k"],
-                    repetition_penalty=opts["repetition_penalty"],
-                )
-        return _to_wav_bytes(wav, self.sample_rate)
+    def synthesize(
+        self,
+        text: str,
+        voice: Optional[str] = None,
+        speed: Optional[float] = None,
+        lang: Optional[str] = None,
+    ) -> bytes:
+        assert self.model is not None
+        use_voice = (voice or VOICE).strip()
+        use_speed = speed if speed is not None else SPEED
+        # Infer language from voice prefix when caller overrides voice without lang
+        if lang:
+            use_lang = lang.strip()
+        elif voice and use_voice.startswith("a"):
+            use_lang = "en-us"
+        elif voice and use_voice.startswith("b"):
+            use_lang = "en-gb"
+        else:
+            use_lang = LANG
+
+        with self.lock:
+            samples, sample_rate = self.model.create(
+                text,
+                voice=use_voice,
+                speed=use_speed,
+                lang=use_lang,
+            )
+        self.sample_rate = int(sample_rate)
+        return _to_wav_bytes(samples, self.sample_rate)
 
 
-def _to_wav_bytes(wav: torch.Tensor, sample_rate: int) -> bytes:
-    """(1, N) float tensor in [-1, 1] -> 16-bit mono PCM WAV bytes."""
-    samples = wav.squeeze().detach().cpu().float().numpy()
+def _to_wav_bytes(samples: np.ndarray, sample_rate: int) -> bytes:
+    """Float32 array in [-1, 1] -> 16-bit mono PCM WAV bytes."""
     pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -185,11 +207,11 @@ async def lifespan(_app: FastAPI):
         await run_in_threadpool(engine.load)
     except Exception as exc:  # keep serving /health so the app can see why
         engine.error = f"{type(exc).__name__}: {exc}"
-        log.exception("Failed to load Chatterbox — JARVIS will fall back to browser speech")
+        log.exception("Failed to load Kokoro — JARVIS will fall back to browser speech")
     yield
 
 
-app = FastAPI(title="JARVIS TTS (Chatterbox)", lifespan=lifespan)
+app = FastAPI(title="JARVIS TTS (Kokoro-82M)", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=ALLOWED_ORIGIN_REGEX,
@@ -203,12 +225,9 @@ app.add_middleware(
 
 class TTSRequest(BaseModel):
     text: str = Field(..., min_length=1)
-    temperature: Optional[float] = Field(None, ge=0.05, le=2.0)
-    top_p: Optional[float] = Field(None, gt=0.0, le=1.0)
-    top_k: Optional[int] = Field(None, ge=1)
-    repetition_penalty: Optional[float] = Field(None, ge=1.0, le=2.0)
-    exaggeration: Optional[float] = Field(None, ge=0.0, le=2.0)
-    cfg_weight: Optional[float] = Field(None, ge=0.0, le=1.0)
+    voice: Optional[str] = None
+    speed: Optional[float] = Field(None, ge=0.5, le=2.0)
+    lang: Optional[str] = None
 
 
 @app.get("/health")
@@ -219,17 +238,15 @@ def health():
         return {"status": "loading"}
     return {
         "status": "ready",
-        "model": MODEL_NAME,
-        "device": engine.device,
+        "model": "kokoro-v1.0",
+        "provider": engine.provider,
+        "voice": VOICE,
+        "lang": LANG,
+        "speed": SPEED,
         "sample_rate": engine.sample_rate,
-        "voice": "custom" if VOICE_PATH else "default",
     }
 
 
-# Requests queue here (one generation at a time on the GPU). Waiting on an
-# asyncio lock — not the thread lock — lets us notice that the browser gave
-# up while queued and skip it, instead of burning GPU time on audio nobody
-# will play and delaying every request behind it.
 _queue = asyncio.Lock()
 
 
@@ -238,6 +255,8 @@ async def tts(req: TTSRequest, request: Request):
     if engine.model is None:
         raise HTTPException(503, detail=engine.error or "Model is still loading")
     text = req.text.strip()
+    if not text:
+        raise HTTPException(422, detail="Text must not be empty")
     if len(text) > MAX_CHARS:
         raise HTTPException(413, detail=f"Text longer than {MAX_CHARS} characters — send one sentence at a time")
 
@@ -248,7 +267,13 @@ async def tts(req: TTSRequest, request: Request):
             return Response(status_code=204)
         started = time.perf_counter()
         try:
-            audio = await run_in_threadpool(engine.synthesize, text, req.model_dump(exclude={"text"}))
+            audio = await run_in_threadpool(
+                engine.synthesize,
+                text,
+                req.voice,
+                req.speed,
+                req.lang,
+            )
         except Exception as exc:
             log.exception("Generation failed")
             raise HTTPException(500, detail=f"Generation failed: {exc}") from exc
@@ -258,7 +283,11 @@ async def tts(req: TTSRequest, request: Request):
     audio_s = (len(audio) - 44) / 2 / engine.sample_rate
     log.info(
         "%.2fs audio in %.2fs (RTF %.2f, queued %.1fs): %s",
-        audio_s, gen_s, gen_s / max(audio_s, 1e-6), wait_s, text[:60],
+        audio_s,
+        gen_s,
+        gen_s / max(audio_s, 1e-6),
+        wait_s,
+        text[:60],
     )
     return Response(content=audio, media_type="audio/wav", headers={"X-Generation-Seconds": f"{gen_s:.3f}"})
 

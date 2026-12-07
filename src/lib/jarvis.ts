@@ -488,38 +488,37 @@ function preloadVoices(): void {
   }
 }
 
-// ─── Chatterbox (local neural TTS sidecar — see tts-server/) ─────────────────
+// ─── Kokoro-82M (local neural TTS sidecar — see tts-server/) ─────────────────
 
-// Unset → browser speechSynthesis only (previous behaviour).
-const CHATTERBOX_URL = (import.meta.env.VITE_CHATTERBOX_URL ?? "").trim().replace(/\/+$/, "");
-// A long sentence takes ~4s on the RTX 2050 when the laptop is quiet and
-// 10–14s under load. 15s keeps the voice consistent through a reply instead
-// of switching to the browser voice mid-way; past that, fall back.
-const CHATTERBOX_TIMEOUT_MS = 15_000;
+// Unset → browser speechSynthesis only.
+const KOKORO_URL = (import.meta.env.VITE_KOKORO_URL ?? "").trim().replace(/\/+$/, "");
+// Kokoro-82M typically synthesizes a sentence in 150–400ms; 10s gives plenty
+// of headroom under heavy CPU load before falling back to browser speech.
+const KOKORO_TIMEOUT_MS = 10_000;
 // After a failure, use browser speech for a while instead of retrying every sentence.
-const CHATTERBOX_RETRY_MS = 30_000;
-let _chatterboxDownUntil = 0;
+const KOKORO_RETRY_MS = 15_000;
+let _kokoroDownUntil = 0;
 
-type ChatterboxRequest = {
+type KokoroRequest = {
   text: string;
   controller: AbortController;
   promise: Promise<Blob | null>;
 };
 
-function chatterboxAvailable(): boolean {
-  return Boolean(CHATTERBOX_URL) && !IS_NATIVE_MOBILE && Date.now() >= _chatterboxDownUntil;
+function kokoroAvailable(): boolean {
+  return Boolean(KOKORO_URL) && !IS_NATIVE_MOBILE && Date.now() >= _kokoroDownUntil;
 }
 
 /** Starts generating one sentence. Resolves to WAV audio, or null on any failure. */
-function requestChatterbox(text: string): ChatterboxRequest {
+function requestKokoro(text: string): KokoroRequest {
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, CHATTERBOX_TIMEOUT_MS);
+  }, KOKORO_TIMEOUT_MS);
 
-  const promise = fetch(`${CHATTERBOX_URL}/tts`, {
+  const promise = fetch(`${KOKORO_URL}/tts`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ text }),
@@ -537,12 +536,12 @@ function requestChatterbox(text: string): ChatterboxRequest {
       const status = (err as { status?: number }).status;
       // 413/422 = this sentence was rejected; the server itself is fine.
       if (status !== 413 && status !== 422) {
-        if (Date.now() >= _chatterboxDownUntil) {
+        if (Date.now() >= _kokoroDownUntil) {
           console.warn(
-            `[TTS] Chatterbox unavailable (${timedOut ? "timed out" : String(err)}) — using browser voice for ${CHATTERBOX_RETRY_MS / 1000}s`,
+            `[TTS] Kokoro unavailable (${timedOut ? "timed out" : String(err)}) — using browser voice for ${KOKORO_RETRY_MS / 1000}s`,
           );
         }
-        _chatterboxDownUntil = Date.now() + CHATTERBOX_RETRY_MS;
+        _kokoroDownUntil = Date.now() + KOKORO_RETRY_MS;
       }
       return null;
     })
@@ -571,10 +570,10 @@ class TTSQueue {
   private pendingFinish = false;
   /** Sentence currently being spoken — used to ignore our own voice echoing into the mic. */
   currentSentence = "";
-  // Chatterbox: the sentence being generated/played, the next one being
+  // Kokoro: the sentence being generated/played, the next one being
   // generated ahead of time, and the element playing the current audio.
-  private currentRequest: ChatterboxRequest | null = null;
-  private prefetched: ChatterboxRequest | null = null;
+  private currentRequest: KokoroRequest | null = null;
+  private prefetched: KokoroRequest | null = null;
   private currentAudio: HTMLAudioElement | null = null;
   private currentAudioUrl: string | null = null;
 
@@ -656,23 +655,23 @@ class TTSQueue {
       return;
     }
 
-    // Desktop: Chatterbox neural voice when the local sidecar is reachable.
+    // Desktop: Kokoro-82M neural voice when the local sidecar is reachable.
     // Any failure falls through to browser speech for this sentence only —
     // the text reply is already in the chat either way.
-    if (chatterboxAvailable()) {
-      const request = this.takeChatterboxRequest(sentence);
+    if (kokoroAvailable()) {
+      const request = this.takeKokoroRequest(sentence);
       this.currentRequest = request;
       this.prefetchNext(); // generate sentence N+1 while N plays
       const audio = await request.promise;
       if (gen !== this.generation) return;
-      if (audio && (await this.playChatterboxAudio(audio, sentence, gen))) return;
+      if (audio && (await this.playKokoroAudio(audio, sentence, gen))) return;
       if (gen !== this.generation) return;
     }
 
     this.speakWithBrowser(sentence, gen);
   }
 
-  private takeChatterboxRequest(sentence: string): ChatterboxRequest {
+  private takeKokoroRequest(sentence: string): KokoroRequest {
     if (this.prefetched?.text === sentence) {
       const request = this.prefetched;
       this.prefetched = null;
@@ -680,16 +679,16 @@ class TTSQueue {
     }
     this.prefetched?.controller.abort();
     this.prefetched = null;
-    return requestChatterbox(sentence);
+    return requestKokoro(sentence);
   }
 
   private prefetchNext(): void {
-    if (this.prefetched || this.queue.length === 0 || !chatterboxAvailable()) return;
-    this.prefetched = requestChatterbox(this.queue[0]);
+    if (this.prefetched || this.queue.length === 0 || !kokoroAvailable()) return;
+    this.prefetched = requestKokoro(this.queue[0]);
   }
 
   /** Resolves true once playback has started (onended advances the queue), false if it couldn't play. */
-  private async playChatterboxAudio(audioBlob: Blob, sentence: string, gen: number): Promise<boolean> {
+  private async playKokoroAudio(audioBlob: Blob, sentence: string, gen: number): Promise<boolean> {
     const url = URL.createObjectURL(audioBlob);
     const audio = new Audio(url);
     this.currentAudio = audio;
@@ -707,7 +706,7 @@ class TTSQueue {
       await audio.play();
     } catch (err) {
       // Autoplay policy (no user gesture yet) or undecodable audio.
-      console.warn("[TTS] Chatterbox playback failed — using browser voice:", err);
+      console.warn("[TTS] Kokoro playback failed — using browser voice:", err);
       release();
       return false;
     }
@@ -717,7 +716,7 @@ class TTSQueue {
       return true; // interrupted while starting — nothing more to do
     }
 
-    console.log("[TTS] Speaking via Chatterbox:", sentence.slice(0, 40));
+    console.log("[TTS] Speaking via Kokoro:", sentence.slice(0, 40));
     let settled = false;
     const finishSentence = () => {
       if (settled) return;
