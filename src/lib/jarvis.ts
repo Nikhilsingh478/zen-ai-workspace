@@ -20,6 +20,7 @@ import {
 import type { GeminiMessage } from "@/lib/gemini";
 import { getHorizonTasks, ensureBooted } from "@/lib/horizon";
 import type { HorizonTask } from "@/lib/horizon";
+import { requestNativeNotificationPermission } from "@/lib/native-notifications";
 import { supabase } from "@/lib/supabase";
 import { toast } from "sonner";
 
@@ -142,7 +143,7 @@ const WAKE_WORDS = ["jarvis", "hey jarvis", "okay jarvis"];
 //        missed at 0.35, while background speech scored 0.00–0.05. The VAD gate
 //        (score only counts while speech is detected) keeps false triggers rare.
 // 0.2 = very sensitive (may false-trigger on similar words)
-const WAKE_DETECT_THRESHOLD = 0.3;
+const WAKE_DETECT_THRESHOLD = 0.15;
 // Minimum ms between wake-word triggers to prevent double-firing on echo
 const WAKE_COOL_MS = 3500;
 // Module-level debounce — ignores rapid re-detections within the same utterance
@@ -194,11 +195,15 @@ const _conversationRuntime: ConversationRuntimeState = {
 // How long to wait for follow-up before ending conversation (ms)
 const CONVERSATION_COOLDOWN_MS = 8000;
 
-// Phrases that signal the user wants to end the conversation
+// Phrases that immediately stop speaking AND stop listening (silent sleep)
+const HARD_STOP_REGEX =
+  /^(?:hey\s+|ok(?:ay)?\s+)?(?:jarvis\s+)?(stop|stop listening|stop talking|cancel|be quiet|shut up|never\s*mind|quiet|silence)(?:\s+jarvis)?[.!?\s]*$/i;
+
+// Phrases that signal a polite conversational farewell
 const CONVERSATION_END_PHRASES = [
   "goodbye", "bye", "bye bye", "that's all", "thats all",
   "thank you", "thanks", "that's it", "thats it",
-  "i'm done", "im done", "stop", "exit", "end",
+  "i'm done", "im done", "exit", "end",
   "nothing else", "no more", "we're done", "were done",
 ];
 
@@ -303,12 +308,63 @@ function cleanTextForSpeech(text: string): string {
     .trim();
 }
 
-// ─── Interrupt listener ───────────────────────────────────────────────────────
+// ─── Echo & noise helpers ─────────────────────────────────────────────────────
+
+const NOISE_FILLERS = new Set(["uh", "um", "hm", "hmm", "ah", "er", "erm"]);
+
+function normalizeWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^\w\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 0);
+}
+
+/**
+ * Returns true if `heard` looks like speaker echo of what JARVIS is currently saying
+ * rather than genuine user speech.
+ */
+function isEchoOfCurrentSpeech(heard: string, spoken: string): boolean {
+  const heardWords = normalizeWords(heard);
+  if (heardWords.length === 0) return true;
+  if (heardWords.length === 1 && NOISE_FILLERS.has(heardWords[0])) return true;
+  if (!spoken.trim()) return false;
+
+  const spokenLower = spoken.toLowerCase();
+  const heardLower = heard.toLowerCase().trim();
+  if (spokenLower.includes(heardLower)) return true;
+
+  const spokenSet = new Set(normalizeWords(spoken));
+  let overlap = 0;
+  for (const w of heardWords) {
+    if (spokenSet.has(w)) overlap++;
+  }
+  return overlap / heardWords.length >= 0.6;
+}
+
+/**
+ * Immediately stops speaking AND stops listening, returning JARVIS to passive
+ * wake-word sleep until the user calls the wake word again.
+ */
+function stopAllAndSleep(): void {
+  console.log("[JARVIS] Hard stop — silencing speech & stopping listener until wake word");
+  stopInterruptListener();
+  stopRecognition();
+  endConversation();
+  ttsQueue.interrupt(false);
+  patch({ isAwake: false, transcript: "" });
+  if (_state.voiceState !== "idle") {
+    transitionAudioState("idle", { isAwake: false, transcript: "" });
+  }
+  if (_state.enabled) {
+    setTimeout(() => void startWakeWordDetection(), 350);
+  }
+}
+
+// ─── Interrupt listener (smart barge-in + hard stop) ──────────────────────────
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let _interruptRecognition: any = null;
-
-const INTERRUPT_WORDS = ["stop", "wait", "hold on", "shut up", "pause", "enough", "quiet", "silence"];
 
 function startInterruptListener(): void {
   if (!SpeechRecognitionCtor) return;
@@ -322,10 +378,6 @@ function startInterruptListener(): void {
       const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const recognition: any = new SR();
-      // continuous + interimResults: recognition stays alive without stopping,
-      // catches partial speech faster, and reduces the effective voice level
-      // required to interrupt — important because the mic picks up TTS output
-      // as ambient noise and raises the confidence threshold.
       recognition.continuous = true;
       recognition.interimResults = true;
       recognition.lang = "en-US";
@@ -333,20 +385,33 @@ function startInterruptListener(): void {
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       recognition.onresult = (event: any) => {
-        // Iterate from resultIndex (not 0) to avoid re-processing old results
+        if (_state.voiceState !== "speaking") return;
+
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const result = event.results[i];
-          // Check all alternatives (up to maxAlternatives)
+          const isFinal = Boolean(result.isFinal);
+
           for (let j = 0; j < result.length; j++) {
-            const transcript: string = result[j].transcript.toLowerCase().trim();
-            const word = INTERRUPT_WORDS.find((w) => transcript.includes(w));
-            // On desktop speakers the mic hears JARVIS itself — ignore a match
-            // that is just the sentence currently being spoken.
-            if (word && !ttsQueue.currentSentence.toLowerCase().includes(word)) {
-              stopInterruptListener();
-              ttsQueue.interrupt(); // owns the interrupted → listening transition
+            const transcript: string = result[j].transcript.trim();
+            const confidence: number = result[j].confidence ?? 0;
+            if (!transcript) continue;
+
+            // 1. Hard stop — silence JARVIS and return to passive wake-word sleep
+            if (HARD_STOP_REGEX.test(transcript)) {
+              stopAllAndSleep();
               return;
             }
+
+            // 2. Smart barge-in — any non-echo user speech interrupts JARVIS
+            //    and opens listening so the user can speak naturally.
+            if (isFinal && confidence > 0 && confidence < 0.4) continue;
+            if (transcript.length < 3 && !isFinal) continue;
+            if (isEchoOfCurrentSpeech(transcript, ttsQueue.currentSentence)) continue;
+
+            console.log(`[JARVIS] Smart barge-in detected: "${transcript}"`);
+            stopInterruptListener();
+            ttsQueue.interrupt(true);
+            return;
           }
         }
       };
@@ -818,7 +883,7 @@ class TTSQueue {
     }
   }
 
-  interrupt(): void {
+  interrupt(resumeListening = true): void {
     this.generation++;
     this.queue = [];
     this.isPlaying = false;
@@ -853,18 +918,20 @@ class TTSQueue {
     }
     const cutOffWhileSpeaking = _state.voiceState === "speaking";
     transitionAudioState("interrupted");
+    if (!resumeListening) {
+      transitionAudioState("idle", { isAwake: false, transcript: "" });
+      return;
+    }
     setTimeout(() => {
       if (_state.voiceState !== "interrupted") return; // dismiss()/disable() already moved on
       if (cutOffWhileSpeaking && _state.enabled) {
         // The user talked over JARVIS — actually listen for what they say next.
-        // (Previously this only set the state to "listening" with no recogniser
-        // running, which left JARVIS deaf until a reload.)
         transitionAudioState("listening");
         startCommandListening();
       } else {
         transitionAudioState("idle");
       }
-    }, 800);
+    }, 500);
   }
 
   setDoneCallback(fn: () => void): void {
@@ -911,9 +978,9 @@ const TASK_CREATE_PATTERN =
   /\b(add|create|make|put|set up|schedule|log|insert|new)\b[^.?!]{0,60}?\b(tasks?|reminders?|to-?dos?|to do( list)?|horizon|calendar|planner)\b/i;
 // Wake-word latency can clip the first words: "add a task to X" → "task to X".
 const CLIPPED_TASK_PATTERN = /^(a |the )?(task|reminder)s?\b/i;
-// Any time reference — quick captures with one become real tasks.
+// Any time or date reference — quick captures with one become real tasks.
 const TIME_REFERENCE_PATTERN =
-  /\b(by|before|at|on|today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next week|\d{1,2}(:\d{2})?\s*(am|pm))\b/i;
+  /\b(by|before|at|on|today|tomorrow|tmrw|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next\s+week|next\s+month|in\s+\d+\s+(?:day|days|week|weeks|month|months)|after\s+(?:\d+|a|an)\s+(?:day|days|week|weeks|month|months)|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,2}(?:st|nd|rd|th)|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}[/-]\d{1,2})\b/i;
 
 export function classifyIntent(message: string): IntentType {
   const lower = message.toLowerCase();
@@ -1679,6 +1746,8 @@ DATE RESOLUTION RULES — always use these when creating tasks:
 - "this weekend" → nearest Saturday in table above
 - "next week" → the Monday row in table above
 - "in N days" → count N rows from TODAY in table above
+- For dates beyond 14 days (e.g. "11th of December", "January 15", "next month", "in 2 months") → compute the exact future YYYY-MM-DD from ${currentDateIST}.
+- When user asks what is scheduled for a specific date → call get_tasks_for_date(taskDate="YYYY-MM-DD").
 - When user says a time like "11:30" or "11:30 PM" → convert to 24h format (23:30) and pass as taskTime HH:MM
 - Priority "highest" or "most important" = "high" in the system
 - NEVER default to any hardcoded date. ALWAYS compute from the table above.
@@ -1765,6 +1834,11 @@ TASK CREATION RULES:
 - No date given → omit taskDate (defaults to today). No time given → omit taskTime. No priority given → omit it (defaults to medium). Never ask the user for a priority.
 - Several tasks in one message → call create_tasks_batch (or create_task once per task).
 - If the previous turn was about a task and the user replies with just a time, date or priority, create/update that task now.
+
+MEMORY RULES:
+- You have persistent memory across sessions (shown in PERSISTENT MEMORIES above). Use it naturally so the user doesn't have to repeat context.
+- Whenever the user shares a lasting preference, personal fact, routine, or important detail ("I prefer...", "My exam is...", "Remember that..."), call save_memory immediately.
+- If the user asks you to forget something, call delete_memory.
 
 TOOL CALLING RULES — READ THIS CAREFULLY:
 - When you need to create a task, call the create_task FUNCTION — do NOT write "create_task(...)" as text.
@@ -1875,6 +1949,140 @@ async function stopNativeWakeWord(): Promise<void> {
 
 // ─── OpenWakeWord engine ──────────────────────────────────────────────────────
 
+// ─── Dual-Engine Wake Word (OpenWakeWord + SpeechRecognition Watcher) ────────
+
+const SPEECH_WAKE_PATTERNS = [
+  /\bhey\s+jarvis\b/i,
+  /\bok(?:ay)?\s+jarvis\b/i,
+  /\bhi\s+jarvis\b/i,
+  /\bhey\s+jarves\b/i,
+  /\bok(?:ay)?\s+jarves\b/i,
+  /\bjarvis\b/i,
+];
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let _speechWakeRec: any = null;
+let _speechWakeActive = false;
+let _speechWakeRestartTimer: ReturnType<typeof setTimeout> | undefined;
+
+function extractWakeInlineCommand(transcript: string): { matched: boolean; remainder: string } {
+  const lower = transcript.toLowerCase().trim();
+  for (const pat of SPEECH_WAKE_PATTERNS) {
+    const m = pat.exec(lower);
+    if (m) {
+      const after = transcript.slice(m.index + m[0].length).replace(/^[\s,.:;!?-]+/, "").trim();
+      return { matched: true, remainder: after };
+    }
+  }
+  return { matched: false, remainder: "" };
+}
+
+function triggerWakeWord(source: string, inlineCommand?: string): void {
+  const now = Date.now();
+  if (now - _lastWakeWordAt < WAKE_DEBOUNCE_MS) {
+    console.log(`[WakeWord:${source}] Debounced`);
+    return;
+  }
+  _lastWakeWordAt = now;
+  console.log(`[WakeWord:${source}] Detected in state ${_state.voiceState}`);
+  if (!_state.enabled) return;
+
+  const state = _state.voiceState;
+  const stuckListening = state === "listening" && !recRef;
+  if (state === "idle" || state === "error" || state === "interrupted" || stuckListening) {
+    stopSpeechWakeWatcher();
+    playWakeChime();
+    if (inlineCommand && inlineCommand.length >= 4) {
+      if (HARD_STOP_REGEX.test(inlineCommand)) {
+        stopAllAndSleep();
+        return;
+      }
+      handleCommand(inlineCommand);
+      return;
+    }
+    transitionAudioState("listening");
+    startCommandListening();
+  }
+}
+
+function startSpeechWakeWatcher(): void {
+  if (!SpeechRecognitionCtor || IS_NATIVE_MOBILE || isMobileUA()) return;
+  if (!_state.enabled || _state.voiceState !== "idle") return;
+  if (_speechWakeActive || _speechWakeRec) return;
+
+  clearTimeout(_speechWakeRestartTimer);
+  _speechWakeActive = true;
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const rec = new (SpeechRecognitionCtor as new () => any)();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = "en-US";
+    rec.maxAlternatives = 3;
+    _speechWakeRec = rec;
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    rec.onresult = (event: any) => {
+      if (_speechWakeRec !== rec || !_speechWakeActive) return;
+      if (_state.voiceState !== "idle") return;
+
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        const isFinal = Boolean(result.isFinal);
+        for (let j = 0; j < result.length; j++) {
+          const transcript: string = result[j].transcript ?? "";
+          const { matched, remainder } = extractWakeInlineCommand(transcript);
+          if (matched) {
+            triggerWakeWord("speech", isFinal && remainder.length >= 4 ? remainder : undefined);
+            return;
+          }
+        }
+      }
+    };
+
+    rec.onerror = (e: { error?: string }) => {
+      if (_speechWakeRec !== rec) return;
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        _speechWakeActive = false;
+        _speechWakeRec = null;
+      }
+    };
+
+    rec.onend = () => {
+      if (_speechWakeRec !== rec) return;
+      _speechWakeRec = null;
+      if (_speechWakeActive && _state.enabled && _state.voiceState === "idle") {
+        _speechWakeRestartTimer = setTimeout(() => {
+          _speechWakeActive = false;
+          startSpeechWakeWatcher();
+        }, 300);
+      } else {
+        _speechWakeActive = false;
+      }
+    };
+
+    rec.start();
+  } catch {
+    _speechWakeActive = false;
+    _speechWakeRec = null;
+  }
+}
+
+function stopSpeechWakeWatcher(): void {
+  clearTimeout(_speechWakeRestartTimer);
+  _speechWakeActive = false;
+  if (_speechWakeRec) {
+    const rec = _speechWakeRec;
+    _speechWakeRec = null;
+    try {
+      rec.abort();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 async function startWakeWordDetection(): Promise<void> {
   // Mobile — use native implementation
   if (IS_NATIVE_MOBILE) {
@@ -1882,12 +2090,15 @@ async function startWakeWordDetection(): Promise<void> {
     return;
   }
 
-  // Desktop web — use existing openwakeword-wasm-browser
-  // Only on desktop — mobile users tap-to-talk exclusively
+  // Desktop web — dual engine: SpeechRecognition wake watcher (no shouting needed)
+  // + OpenWakeWord WASM co-detector.
   if (isMobileUA()) return;
+  if (!_state.enabled) return;
+
+  startSpeechWakeWatcher();
+
   if (_wakeWordActive) return;
   if (_wakeWordInitializing) return; // prevent parallel initialization
-  if (!_state.enabled) return;
 
   _wakeWordInitializing = true;
 
@@ -1912,24 +2123,8 @@ async function startWakeWordDetection(): Promise<void> {
 
     // Step 3 — wire events only after load completes
     engine.on("detect", ({ keyword, score }: { keyword: string; score: number }) => {
-      const now = Date.now();
-      // Debounce — the engine fires multiple events per utterance as audio frames slide
-      if (now - _lastWakeWordAt < WAKE_DEBOUNCE_MS) {
-        console.log(`[WakeWord] Debounced detection: ${keyword} (score: ${score.toFixed(2)})`);
-        return;
-      }
-      _lastWakeWordAt = now;
-      console.log(`[WakeWord] Detected: ${keyword} (score: ${score.toFixed(2)}) in state ${_state.voiceState}`);
-      if (!_state.enabled) return;
-
-      const state = _state.voiceState;
-      // "listening" with no recogniser running is a stuck state — recover it.
-      const stuckListening = state === "listening" && !recRef;
-      if (state === "idle" || state === "error" || state === "interrupted" || stuckListening) {
-        playWakeChime();
-        transitionAudioState("listening");
-        startCommandListening();
-      }
+      console.log(`[WakeWord:oww] ${keyword} score=${score.toFixed(2)}`);
+      triggerWakeWord("oww");
     });
 
     engine.on("error", (err: Error) => {
@@ -2106,7 +2301,8 @@ async function stopWakeWordDetection(): Promise<void> {
     return;
   }
 
-  // Desktop web — existing stop logic
+  // Desktop web — stop both speech wake watcher and OpenWakeWord
+  stopSpeechWakeWatcher();
   _wakeWordActive = false;
   _wakeWordInitializing = false;
 
@@ -2200,6 +2396,7 @@ function startRecognition(): void {
   if (!SpeechRecognitionCtor) return;
   if (recRef) return;
 
+  stopSpeechWakeWatcher();
   clearTimeout(restartTimer);
   intentionalStop = false;
   accumulatedFinalText = "";
@@ -2210,7 +2407,7 @@ function startRecognition(): void {
   rec.continuous = true;
   rec.interimResults = true;
   rec.lang = "en-US";
-  rec.maxAlternatives = 1;
+  rec.maxAlternatives = 3;
   recRef = rec;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -2218,15 +2415,25 @@ function startRecognition(): void {
     if (recRef !== rec) return;
 
     for (let i = event.resultIndex; i < event.results.length; i++) {
-      const text: string = event.results[i][0].transcript.trim();
-      const isFinal: boolean = event.results[i].isFinal;
-      const lower = text.toLowerCase();
+      const result = event.results[i];
+      const text: string = result[0].transcript.trim();
+      const confidence: number = result[0].confidence ?? 0;
+      const isFinal: boolean = Boolean(result.isFinal);
+
+      // Hard stop — immediately silence and return to passive wake-word sleep
+      if (HARD_STOP_REGEX.test(text)) {
+        stopAllAndSleep();
+        return;
+      }
+
+      // Noise filtering: ignore low-confidence background noise and filler sounds
+      if (isFinal && confidence > 0 && confidence < 0.35) continue;
+      if (NOISE_FILLERS.has(text.toLowerCase())) continue;
 
       // Interrupt detection while speaking
       if (_state.voiceState === "speaking") {
-        const word = INTERRUPT_WORDS.find((w) => lower.includes(w));
-        if (word && !ttsQueue.currentSentence.toLowerCase().includes(word)) {
-          ttsQueue.interrupt();
+        if (!isEchoOfCurrentSpeech(text, ttsQueue.currentSentence)) {
+          ttsQueue.interrupt(true);
           const interruptMsg: JarvisMessage = {
             id: crypto.randomUUID(),
             role: "jarvis",
@@ -2237,6 +2444,7 @@ function startRecognition(): void {
           patch({ messages: [..._state.messages, interruptMsg] });
           return;
         }
+        continue;
       }
 
       // Command mode — accumulate transcript and arm silence timer
@@ -2515,7 +2723,8 @@ const TOOLS_INTENTS: ReadonlySet<IntentType> = new Set([
   "memory_query",
 ]);
 
-const TASK_KEYWORD_PATTERN = /\b(tasks?|horizon|remind(er)?s?|to-?dos?|schedule)\b/i;
+const TASK_KEYWORD_PATTERN =
+  /\b(tasks?|horizon|remind(er)?s?|to-?dos?|schedule|calendar|meeting|appointment|deadline|alarm|event|due|remember|memor(y|ies)|forget)\b/i;
 // When the previous turn went through the tool path, its follow-up must too.
 const TOOL_FOLLOW_UP_WINDOW_MS = 90_000;
 let _lastToolTurnAt = 0;
@@ -2524,6 +2733,12 @@ let _lastToolTurnAt = 0;
 
 async function handleCommand(commandText: string) {
   if (!commandText.trim()) return;
+
+  // Hard stop — immediately silence and return to passive wake-word sleep
+  if (HARD_STOP_REGEX.test(commandText)) {
+    stopAllAndSleep();
+    return;
+  }
 
   // ── Conversation runtime tracking ────────────────────────────────────────────
   if (_conversationRuntime.mode === "idle") {
@@ -2767,6 +2982,11 @@ async function handleCommand(commandText: string) {
           ],
         });
       }
+
+      // Refresh persistent memories & system prompt if memory/context tools ran
+      if (intent === "memory_capture" || intent === "memory_query" || /\b(remember|memory|forget)\b/i.test(commandText)) {
+        void refreshJarvisMemoryContext();
+      }
     } else if (requiresCodeExecution(commandText)) {
       // ── Code execution path ───────────────────────────────────────────────────
       rawResponse = await geminiAPI.generateWithTools(
@@ -2912,6 +3132,17 @@ async function handleCommand(commandText: string) {
  * Does NOT create a session — session creation is deferred until first message.
  * Also cleans up any legacy empty sessions on first call.
  */
+export async function refreshJarvisMemoryContext(): Promise<void> {
+  try {
+    const memories = await getRecentMemories(40);
+    const systemPrompt = buildJarvisSystemPrompt(memories, _state.sessionSummaries);
+    patch({ recentMemories: memories, systemPrompt });
+    geminiAPI.invalidateContextCache?.();
+  } catch {
+    /* ignore */
+  }
+}
+
 export async function initJarvisSession(): Promise<void> {
   try {
     // Clean up legacy empty sessions from before the lazy-session fix
@@ -2922,7 +3153,7 @@ export async function initJarvisSession(): Promise<void> {
       .then(() => null, () => null);
 
     const [memories, summaries, timelineMonths, habitInsight] = await Promise.all([
-      getRecentMemories(20),
+      getRecentMemories(40),
       getRecentSessionSummaries(3),
       fetchTimelineContext(),
       analyzeHabits(),
@@ -2960,6 +3191,8 @@ export const jarvis = {
       /* ignore */
     }
     patch({ enabled: true });
+    // Proactively request notification permission during a user gesture
+    void requestNativeNotificationPermission().catch(() => null);
     transitionAudioState("idle");
     if (!_wakeWordActive && !_wakeWordInitializing) {
       void startWakeWordDetection();
@@ -2975,7 +3208,7 @@ export const jarvis = {
     }
     void stopWakeWordDetection();
     stopRecognition();
-    ttsQueue.interrupt();
+    ttsQueue.interrupt(false);
     if (typeof window !== "undefined" && "speechSynthesis" in window && window.speechSynthesis) {
       window.speechSynthesis.cancel();
     }

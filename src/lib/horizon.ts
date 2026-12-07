@@ -477,9 +477,11 @@ export async function addTaskDirect(task: {
 
     const createdTask = rowToTask(data as Row);
 
-    // Patch in-memory store so Horizon page updates immediately
+    // Patch in-memory store so Horizon page updates immediately (deduped against realtime)
     setState({
-      tasks: [...state.tasks, createdTask].sort(sortTasks),
+      tasks: state.tasks.some((t) => t.id === createdTask.id)
+        ? state.tasks
+        : [...state.tasks, createdTask].sort(sortTasks),
     });
 
     if (typeof window !== "undefined") {

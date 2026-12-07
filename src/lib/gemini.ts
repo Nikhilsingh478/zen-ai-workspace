@@ -132,6 +132,30 @@ const JARVIS_TOOLS = [
     parameters: { type: "object", properties: {} },
   },
   {
+    name: "get_tasks_for_date",
+    description:
+      "Retrieves all tasks scheduled for a specific date (e.g. tomorrow, December 11, next Monday).",
+    parameters: {
+      type: "object",
+      properties: {
+        taskDate: { type: "string", description: "Date in YYYY-MM-DD format" },
+      },
+      required: ["taskDate"],
+    },
+  },
+  {
+    name: "delete_memory",
+    description:
+      "Deletes or forgets a saved persistent memory when the user says 'forget that', 'remove memory', or says a remembered fact is no longer true.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Keyword or phrase matching the memory to forget" },
+      },
+      required: ["query"],
+    },
+  },
+  {
     name: "get_pending_tasks",
     description:
       "Retrieves all incomplete tasks across all dates when the user asks about backlog, pending work, or unfinished tasks.",
@@ -338,6 +362,13 @@ function normalizeTaskDate(raw: unknown): string | null {
     const daysUntilMon = (1 - today.getDay() + 7) % 7 || 7;
     return localDateKey(new Date(today.getTime() + daysUntilMon * 86400000));
   }
+  if (s === "next month") {
+    const targetMonth = today.getMonth() + 1;
+    const targetYear = today.getFullYear() + Math.floor(targetMonth / 12);
+    const m = targetMonth % 12;
+    const maxDay = new Date(targetYear, m + 1, 0).getDate();
+    return localDateKey(new Date(targetYear, m, Math.min(today.getDate(), maxDay)));
+  }
   if (s === "end of week" || s === "end of the week") {
     const daysUntilFri = (5 - today.getDay() + 7) % 7 || 7;
     return localDateKey(new Date(today.getTime() + daysUntilFri * 86400000));
@@ -347,17 +378,30 @@ function normalizeTaskDate(raw: unknown): string | null {
   const isoMatch = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (isoMatch) return `${isoMatch[1]}-${isoMatch[2].padStart(2, "0")}-${isoMatch[3].padStart(2, "0")}`;
 
-  // MM/DD/YYYY or MM/DD/YY
-  const mdyMatch = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
-  if (mdyMatch) {
-    const year = mdyMatch[3].length === 2 ? `20${mdyMatch[3]}` : mdyMatch[3];
-    return `${year}-${mdyMatch[1].padStart(2, "0")}-${mdyMatch[2].padStart(2, "0")}`;
+  // DD/MM/YYYY or DD-MM-YYYY (with MM/DD fallback when 2nd number > 12)
+  const slashDashMatch = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/);
+  if (slashDashMatch) {
+    const first = parseInt(slashDashMatch[1], 10);
+    const second = parseInt(slashDashMatch[2], 10);
+    const year = slashDashMatch[3].length === 2 ? `20${slashDashMatch[3]}` : slashDashMatch[3];
+    // If second > 12, it must be MM/DD/YYYY; otherwise treat as DD/MM/YYYY (IST standard)
+    const [day, month] = second > 12 && first <= 12 ? [second, first] : [first, second];
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
   }
 
-  // "in N days/weeks"
-  const inMatch = s.match(/^in\s+(\d+)\s+(day|days|week|weeks)$/);
+  // "in N days/weeks/months" or "after N days/weeks/months" or "after a month"
+  const inMatch = s.match(/^(?:in|after)\s+(\d+|a|an)\s+(day|days|week|weeks|month|months)$/);
   if (inMatch) {
-    const n = parseInt(inMatch[1], 10);
+    const n = inMatch[1] === "a" || inMatch[1] === "an" ? 1 : parseInt(inMatch[1], 10);
+    if (inMatch[2].startsWith("month")) {
+      const targetMonth = today.getMonth() + n;
+      const targetYear = today.getFullYear() + Math.floor(targetMonth / 12);
+      const m = targetMonth % 12;
+      const maxDay = new Date(targetYear, m + 1, 0).getDate();
+      return localDateKey(new Date(targetYear, m, Math.min(today.getDate(), maxDay)));
+    }
     const unit = inMatch[2].startsWith("week") ? 7 : 1;
     return localDateKey(new Date(today.getTime() + n * unit * 86400000));
   }
@@ -397,7 +441,8 @@ function normalizeTaskDate(raw: unknown): string | null {
       return localDateKey(candidate);
     }
   }
-  const monthDayMatch2 = s.match(/^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)(?:\s+(\d{4}))?$/);
+  // "11th of December", "5 November", "5th November 2026"
+  const monthDayMatch2 = s.match(/^(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-z]+)(?:\s+(\d{4}))?$/);
   if (monthDayMatch2) {
     const monthIdx = MONTH_NAMES[monthDayMatch2[2]];
     if (monthIdx !== undefined) {
@@ -503,8 +548,24 @@ export async function executeToolCall(
     }
 
     if (toolName === "save_memory") {
-      const content = String(toolArgs.content ?? "");
+      const content = String(toolArgs.content ?? "").trim();
       const memory_type = String(toolArgs.memory_type ?? "general");
+      if (!content) return "Failed to save memory: empty content.";
+
+      // Deduplicate against existing memories (case-insensitive substring match)
+      const { data: existing } = await supabase
+        .from("jarvis_memory")
+        .select("id, content")
+        .order("created_at", { ascending: false })
+        .limit(40);
+      const lower = content.toLowerCase();
+      const dup = (existing as Array<{ id: string; content: string }> | null)?.find(
+        (m) => m.content.toLowerCase() === lower,
+      );
+      if (dup) {
+        return `Memory already saved: "${dup.content}" (type: ${memory_type}).`;
+      }
+
       const { error } = await supabase.from("jarvis_memory").insert({
         content,
         memory_type,
@@ -512,6 +573,43 @@ export async function executeToolCall(
       });
       if (error) return `Failed to save memory: ${error.message}`;
       return `Memory saved: "${content}" (type: ${memory_type}).`;
+    }
+
+    if (toolName === "delete_memory") {
+      const query = String(toolArgs.query ?? "").trim().toLowerCase();
+      if (!query) return "Failed to delete memory: no query provided.";
+      const { data, error } = await supabase
+        .from("jarvis_memory")
+        .select("id, content")
+        .order("created_at", { ascending: false })
+        .limit(50);
+      if (error || !data) return "Failed to search memories for deletion.";
+      const matches = (data as Array<{ id: string; content: string }>).filter((m) =>
+        m.content.toLowerCase().includes(query),
+      );
+      if (matches.length === 0) return `No saved memory matched "${query}".`;
+      const target = matches[0];
+      const { error: delErr } = await supabase.from("jarvis_memory").delete().eq("id", target.id);
+      if (delErr) return `Failed to delete memory: ${delErr.message}`;
+      return `Forgot memory: "${target.content}".`;
+    }
+
+    if (toolName === "get_tasks_for_date") {
+      const dateStr = normalizeTaskDate(toolArgs.taskDate);
+      if (!dateStr) return `Could not parse date "${String(toolArgs.taskDate)}".`;
+      const { data, error } = await supabase
+        .from("horizon_tasks")
+        .select("*")
+        .eq("task_date", dateStr)
+        .order("task_time", { ascending: true });
+      if (error || !data || data.length === 0) {
+        return `No tasks scheduled for ${dateStr}.`;
+      }
+      const rows = data as Array<{ title: string; task_time: string; priority: string; completed: boolean }>;
+      const list = rows
+        .map((t) => `• ${t.title} at ${t.task_time} (${t.priority} priority)${t.completed ? " ✓" : ""}`)
+        .join("\n");
+      return `Tasks for ${dateStr}:\n${list}`;
     }
 
     if (toolName === "get_today_tasks") {
@@ -768,6 +866,7 @@ const ACTION_TOOLS: ReadonlySet<string> = new Set([
   "create_task",
   "create_tasks_batch",
   "save_memory",
+  "delete_memory",
   "delete_task",
   "update_task",
   "update_user_context",
@@ -1033,6 +1132,10 @@ class GeminiAPI {
       console.warn("[Gemini] Fallback key (VITE_GEMINI_API_KEY_2) not configured — single-key mode.");
   }
 
+  invalidateContextCache(): void {
+    cacheManager.invalidate();
+  }
+
   private async _request(
     apiKey: string,
     body: GeminiRequest,
@@ -1217,6 +1320,29 @@ class GeminiAPI {
     if (raw?.ok && !raw.data?.candidates?.[0]?.content?.parts?.length) {
       console.warn("[Gemini] Empty response — retrying once.");
       raw = await requestOnce();
+    }
+
+    // Guard against Gemini claiming it scheduled/saved a task in plain text without
+    // actually invoking a tool when intent was task_creation.
+    const firstParts = raw?.data?.candidates?.[0]?.content?.parts ?? [];
+    const hasFunctionCall = firstParts.some((p) => "functionCall" in p && Boolean(p.functionCall));
+    const isTaskCreationHint = systemPrompt.includes("pre-classified as: task_creation");
+    if (raw?.ok && isTaskCreationHint && !hasFunctionCall && !overrideTools) {
+      const plainText = firstParts.map((p) => ("text" in p ? p.text : "")).join(" ");
+      const looksLikeTextTool = /^\w+\(.+\)\s*$/s.test(plainText.trim());
+      if (!looksLikeTextTool) {
+        console.warn("[Gemini] task_creation returned text without tool call — forcing tool call (mode: ANY)");
+        const forcedBody: GeminiRequest = {
+          ...body,
+          toolConfig: { functionCallingConfig: { mode: "ANY" } },
+        };
+        const forced = this.primaryKey
+          ? await this._rawRequest(this.primaryKey, forcedBody, undefined, thinkingBudget)
+          : null;
+        if (forced?.ok && forced.data?.candidates?.[0]?.content?.parts?.some((p) => "functionCall" in p)) {
+          raw = forced;
+        }
+      }
     }
 
     if (raw?.status === 429) {

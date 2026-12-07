@@ -306,43 +306,49 @@ function scheduleWebNotification(
   if (delayMs <= 0) return; // already past — skip
 
   const fire = () => {
+    const remaining = scheduledAt.getTime() - Date.now();
+    if (remaining > 1000) {
+      // Re-arm for reminders >24.8 days in the future (JS setTimeout max is 2^31-1 ms)
+      const nextTimeoutId = setTimeout(fire, Math.min(remaining, 2_147_483_647));
+      _webTimers.set(taskId, { timeoutId: nextTimeoutId, notificationId });
+      return;
+    }
+
     _webTimers.delete(taskId);
+
+    // Always show the in-app banner so the reminder is never missed even if browser
+    // notification permission wasn't granted.
+    showInAppNotification({
+      title,
+      body,
+      url: `/horizon?task=${taskId}`,
+    });
+
     if (typeof Notification === "undefined") return;
+    if (Notification.permission !== "granted") return;
 
-    const showIt = () => {
-      try {
-        if (Notification.permission !== "granted") return;
-        const n = new Notification(title, {
-          body,
-          icon: "/favicon.png",
-          badge: "/favicon.png",
-          tag: `horizon-${notificationId}`,
-          requireInteraction: true,
-          silent: false,
-          data: { taskId },
-        } as NotificationOptions);
-        n.onclick = () => {
-          window.focus();
-          window.location.href = `/horizon?task=${taskId}`;
-          n.close();
-        };
-        console.debug(`[native-notifications] Web reminder fired for task ${taskId}`);
-      } catch (err) {
-        console.warn("[native-notifications] Web Notification display error:", err);
-      }
-    };
-
-    if (Notification.permission === "granted") {
-      showIt();
-    } else if (Notification.permission === "default") {
-      Notification.requestPermission().then((perm) => {
-        if (perm === "granted") showIt();
-      });
+    try {
+      const n = new Notification(title, {
+        body,
+        icon: "/favicon.png",
+        badge: "/favicon.png",
+        tag: `horizon-${notificationId}`,
+        requireInteraction: true,
+        silent: false,
+        data: { taskId },
+      } as NotificationOptions);
+      n.onclick = () => {
+        window.focus();
+        window.location.href = `/horizon?task=${taskId}`;
+        n.close();
+      };
+      console.debug(`[native-notifications] Web reminder fired for task ${taskId}`);
+    } catch (err) {
+      console.warn("[native-notifications] Web Notification display error:", err);
     }
   };
 
-  // setTimeout is limited to ~24.8 days (2^31 ms), which is fine for task reminders.
-  // For reminders far in the future, the app boot-time reconciliation re-registers them.
+  // setTimeout is limited to ~24.8 days (2^31-1 ms); longer delays chain via `fire` above.
   const timeoutId = setTimeout(fire, Math.min(delayMs, 2_147_483_647));
   _webTimers.set(taskId, { timeoutId, notificationId });
 
