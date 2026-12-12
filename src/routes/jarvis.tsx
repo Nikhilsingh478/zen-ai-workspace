@@ -16,6 +16,7 @@ import type { JarvisSession, Memory } from "@/lib/jarvis";
 import type { SearchSource, SearchType } from "@/lib/gemini";
 import { useHorizon } from "@/lib/horizon";
 import { AICore } from "@/components/jarvis/ai-core";
+import { GeminiLivePanel } from "@/components/jarvis/gemini-live-panel";
 import { SearchResult } from "@/components/jarvis/search-result";
 import { isVoiceAssistantSupported } from "@/hooks/use-voice-assistant";
 import { JarvisNative } from "@/lib/platform/jarvis-native";
@@ -194,6 +195,8 @@ function StatusPanel({
 
   return (
     <div className="flex flex-col gap-2 h-full overflow-y-auto" style={{ scrollbarWidth: "none" }}>
+      <GeminiLivePanel />
+
       <HudPanel label="AI STATUS">
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <div
@@ -1351,6 +1354,11 @@ function JarvisPage() {
           onClick={() => void handleVoice()}
         >
           <AICore voiceState={voiceState} isAwake={isActive} size={180} />
+        </div>
+
+        {/* Gemini Live controls (voice, camera, thinking, affective dialog) */}
+        <div className="px-4 pb-2 flex-shrink-0">
+          <GeminiLivePanel />
         </div>
 
         {/* Transcript — shown while listening */}

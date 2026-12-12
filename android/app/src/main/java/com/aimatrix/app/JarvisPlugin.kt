@@ -6,7 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
@@ -121,6 +123,8 @@ class JarvisPlugin : Plugin() {
     @PluginMethod
     fun stopJarvisService(call: PluginCall) {
         try {
+            context.getSharedPreferences(JarvisService.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putBoolean(JarvisService.KEY_SERVICE_ENABLED, false).apply()
             context.stopService(Intent(context, JarvisService::class.java))
             Log.i(TAG, "JarvisService stopped")
             call.resolve(JSObject().apply { put("success", true) })
@@ -303,6 +307,36 @@ class JarvisPlugin : Plugin() {
                 put("success", false)
                 put("reason", "No OEM-specific autostart screen found")
             })
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Display Over Other Apps (SYSTEM_ALERT_WINDOW)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    @PluginMethod
+    fun checkOverlayPermission(call: PluginCall) {
+        val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+        call.resolve(JSObject().apply { put("granted", granted) })
+    }
+
+    @PluginMethod
+    fun requestOverlayPermission(call: PluginCall) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)) {
+            call.resolve(JSObject().apply { put("granted", true) })
+            return
+        }
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            call.resolve(JSObject().apply { put("granted", false); put("openedSettings", true) })
+        } catch (e: Exception) {
+            call.reject("Failed to open overlay permission settings: ${e.message}")
         }
     }
 }

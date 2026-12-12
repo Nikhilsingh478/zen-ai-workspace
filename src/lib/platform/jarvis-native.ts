@@ -226,4 +226,27 @@ export const JarvisNative = {
       reason?: string;
     };
   },
+
+  /**
+   * Check whether "Display over other apps" (SYSTEM_ALERT_WINDOW) is granted.
+   * Required on Android 10+ to launch Jarvis from background/lockscreen.
+   */
+  async checkOverlayPermission(): Promise<boolean> {
+    const plugin = getPlugin();
+    if (!plugin) return true;
+    const res = (await plugin.checkOverlayPermission()) as { granted: boolean };
+    return res.granted;
+  },
+
+  /**
+   * Open the Android "Display over other apps" settings screen for this app.
+   */
+  async requestOverlayPermission(): Promise<{ granted: boolean; openedSettings?: boolean }> {
+    const plugin = getPlugin();
+    if (!plugin) return { granted: true };
+    return (await plugin.requestOverlayPermission()) as {
+      granted: boolean;
+      openedSettings?: boolean;
+    };
+  },
 };

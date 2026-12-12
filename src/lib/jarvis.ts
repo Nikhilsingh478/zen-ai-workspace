@@ -21,6 +21,8 @@ import type { GeminiMessage } from "@/lib/gemini";
 import { getHorizonTasks, ensureBooted } from "@/lib/horizon";
 import type { HorizonTask } from "@/lib/horizon";
 import { requestNativeNotificationPermission } from "@/lib/native-notifications";
+import { geminiLive, getGeminiLiveSnapshot } from "@/lib/gemini-live";
+import type { LiveConfig } from "@/lib/gemini-live";
 import { supabase } from "@/lib/supabase";
 import { toast } from "sonner";
 
@@ -196,8 +198,20 @@ const _conversationRuntime: ConversationRuntimeState = {
 const CONVERSATION_COOLDOWN_MS = 8000;
 
 // Phrases that immediately stop speaking AND stop listening (silent sleep)
-const HARD_STOP_REGEX =
-  /^(?:hey\s+|ok(?:ay)?\s+)?(?:jarvis\s+)?(stop|stop listening|stop talking|cancel|be quiet|shut up|never\s*mind|quiet|silence)(?:\s+jarvis)?[.!?\s]*$/i;
+const HARD_STOP_PHRASE_REGEX =
+  /^(?:no\s+|uh\s+|um\s+|hey\s+|ok(?:ay)?\s+|please\s+|jarvis\s+)*(?:stop(?:\s+(?:it|now|please|listening|talking|speaking|jarvis))?|jarvis\s+stop|cancel|be\s+quiet|shut\s+up|never\s*mind|quiet|silence|enough)(?:\s+(?:jarvis|please|now))?[.!?\s]*$/i;
+
+function isHardStopCommand(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  if (/\b(add|create|remind|schedule|task|note|horizon)\b/i.test(t)) return false;
+  if (HARD_STOP_PHRASE_REGEX.test(t)) return true;
+  const words = t.toLowerCase().replace(/[^\w\s]/g, "").split(/\s+/).filter(Boolean);
+  if (words.length <= 5 && (words[words.length - 1] === "stop" || words.includes("shut up") || words.slice(-2).join(" ") === "stop listening" || words.slice(-2).join(" ") === "stop talking")) {
+    return true;
+  }
+  return false;
+}
 
 // Phrases that signal a polite conversational farewell
 const CONVERSATION_END_PHRASES = [
@@ -266,16 +280,19 @@ function transitionAudioState(
   extra?: Partial<Omit<JarvisState, "voiceState">>,
 ): void {
   const prev = _state.voiceState;
+  const activeInterruptPrev = prev === "speaking" || prev === "processing";
+  const activeInterruptNext = next === "speaking" || next === "processing";
 
-  // Leaving speaking state — tear down interrupt listener
-  if (prev === "speaking" && next !== "speaking") {
+  // Leaving processing/speaking state — tear down interrupt listener
+  if (activeInterruptPrev && !activeInterruptNext) {
     stopInterruptListener();
   }
 
   patch({ voiceState: next, ...extra });
 
-  // Entering speaking state — start interrupt listener
-  if (next === "speaking" && prev !== "speaking") {
+  // Entering processing/speaking state — start interrupt listener so "stop" works
+  // both while JARVIS is thinking/generating TTS and while speaking
+  if (activeInterruptNext && !activeInterruptPrev) {
     startInterruptListener();
   }
 
@@ -342,12 +359,15 @@ function isEchoOfCurrentSpeech(heard: string, spoken: string): boolean {
   return overlap / heardWords.length >= 0.6;
 }
 
+let _commandGeneration = 0;
+
 /**
  * Immediately stops speaking AND stops listening, returning JARVIS to passive
  * wake-word sleep until the user calls the wake word again.
  */
 function stopAllAndSleep(): void {
   console.log("[JARVIS] Hard stop — silencing speech & stopping listener until wake word");
+  _commandGeneration++;
   stopInterruptListener();
   stopRecognition();
   endConversation();
@@ -355,6 +375,9 @@ function stopAllAndSleep(): void {
   patch({ isAwake: false, transcript: "" });
   if (_state.voiceState !== "idle") {
     transitionAudioState("idle", { isAwake: false, transcript: "" });
+  }
+  if (IS_NATIVE_MOBILE) {
+    void JarvisNative.cancelCommandListening().catch(() => null);
   }
   if (_state.enabled) {
     setTimeout(() => void startWakeWordDetection(), 350);
@@ -367,11 +390,11 @@ function stopAllAndSleep(): void {
 let _interruptRecognition: any = null;
 
 function startInterruptListener(): void {
-  if (!SpeechRecognitionCtor) return;
+  if (!SpeechRecognitionCtor || IS_NATIVE_MOBILE) return;
   if (_interruptRecognition) return;
 
   function createAndStart(): void {
-    if (_state.voiceState !== "speaking") return;
+    if (_state.voiceState !== "speaking" && _state.voiceState !== "processing") return;
 
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -385,7 +408,7 @@ function startInterruptListener(): void {
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       recognition.onresult = (event: any) => {
-        if (_state.voiceState !== "speaking") return;
+        if (_state.voiceState !== "speaking" && _state.voiceState !== "processing") return;
 
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const result = event.results[i];
@@ -397,10 +420,13 @@ function startInterruptListener(): void {
             if (!transcript) continue;
 
             // 1. Hard stop — silence JARVIS and return to passive wake-word sleep
-            if (HARD_STOP_REGEX.test(transcript)) {
+            if (isHardStopCommand(transcript)) {
               stopAllAndSleep();
               return;
             }
+
+            // Only barge-in while speaking (not while still processing)
+            if (_state.voiceState !== "speaking") continue;
 
             // 2. Smart barge-in — any non-echo user speech interrupts JARVIS
             //    and opens listening so the user can speak naturally.
@@ -417,11 +443,11 @@ function startInterruptListener(): void {
       };
 
       // With continuous = true the instance should not end on its own.
-      // Restart only if it stops unexpectedly while still in speaking state.
+      // Restart only if it stops unexpectedly while still in speaking/processing state.
       recognition.onend = () => {
-        if (_state.voiceState === "speaking") {
+        if (_state.voiceState === "speaking" || _state.voiceState === "processing") {
           setTimeout(() => {
-            if (_state.voiceState === "speaking") {
+            if (_state.voiceState === "speaking" || _state.voiceState === "processing") {
               createAndStart();
             }
           }, 100);
@@ -430,9 +456,9 @@ function startInterruptListener(): void {
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       recognition.onerror = (event: any) => {
-        // Non-fatal errors — restart if still in speaking state
+        // Non-fatal errors — restart if still in speaking/processing state
         if (event.error === "aborted" || event.error === "no-speech") {
-          if (_state.voiceState === "speaking") {
+          if (_state.voiceState === "speaking" || _state.voiceState === "processing") {
             setTimeout(() => createAndStart(), 200);
           }
         }
@@ -1897,19 +1923,40 @@ async function startNativeWakeWord(): Promise<void> {
         if (now - _lastWakeWordAt < WAKE_DEBOUNCE_MS) return;
         _lastWakeWordAt = now;
 
-        // Activate JARVIS
+        // Activate JARVIS (JarvisService.kt already transitions to COMMAND_CAPTURING)
         if (_state.voiceState === 'idle' && _state.enabled) {
+          patch({ isAwake: true, transcript: "" });
           transitionAudioState('listening');
-          startCommandListening();
         }
       });
 
     _nativeCommandListener = await JarvisNative.onCommand(({ transcript }) => {
       const command = transcript.trim();
-      if (!command || _state.voiceState !== "listening") return;
+      if (!command) return;
+      if (isHardStopCommand(command)) {
+        stopAllAndSleep();
+        return;
+      }
+      if (_state.voiceState !== "listening") return;
       patch({ transcript: command });
       void handleCommand(command);
     });
+
+    // Ensure battery optimization exemption & overlay permission for 24/7 lockscreen wake
+    const ignoringBattery = await JarvisNative.checkBatteryOptimization();
+    if (!ignoringBattery) {
+      void JarvisNative.requestBatteryOptimization().catch(() => null);
+    }
+    const hasOverlay = await JarvisNative.checkOverlayPermission();
+    if (!hasOverlay) {
+      toast.info('Enable "Display over other apps" so Jarvis can wake over lock screen', {
+        duration: 5000,
+        action: {
+          label: "Allow",
+          onClick: () => void JarvisNative.requestOverlayPermission().catch(() => null),
+        },
+      });
+    }
 
     // Start native listening
     await JarvisNative.startService();
@@ -1993,7 +2040,7 @@ function triggerWakeWord(source: string, inlineCommand?: string): void {
     stopSpeechWakeWatcher();
     playWakeChime();
     if (inlineCommand && inlineCommand.length >= 4) {
-      if (HARD_STOP_REGEX.test(inlineCommand)) {
+      if (isHardStopCommand(inlineCommand)) {
         stopAllAndSleep();
         return;
       }
@@ -2421,7 +2468,7 @@ function startRecognition(): void {
       const isFinal: boolean = Boolean(result.isFinal);
 
       // Hard stop — immediately silence and return to passive wake-word sleep
-      if (HARD_STOP_REGEX.test(text)) {
+      if (isHardStopCommand(text)) {
         stopAllAndSleep();
         return;
       }
@@ -2735,10 +2782,12 @@ async function handleCommand(commandText: string) {
   if (!commandText.trim()) return;
 
   // Hard stop — immediately silence and return to passive wake-word sleep
-  if (HARD_STOP_REGEX.test(commandText)) {
+  if (isHardStopCommand(commandText)) {
     stopAllAndSleep();
     return;
   }
+
+  const cmdGen = ++_commandGeneration;
 
   // ── Conversation runtime tracking ────────────────────────────────────────────
   if (_conversationRuntime.mode === "idle") {
@@ -2798,6 +2847,7 @@ async function handleCommand(commandText: string) {
 
   try {
     await ensureBooted();
+    if (cmdGen !== _commandGeneration) return;
 
     const intent = classifyIntent(commandText);
     const systemPrompt =
@@ -2964,6 +3014,7 @@ async function handleCommand(commandText: string) {
         sessionId,
         thinkingBudget,
       );
+      if (cmdGen !== _commandGeneration) return;
 
       // Check if executeToolCall signalled a context update — inject silent UI badge
       const contextUpdate = takePendingContextUpdate();
@@ -3011,6 +3062,7 @@ async function handleCommand(commandText: string) {
         );
 
         for await (const token of stream) {
+          if (cmdGen !== _commandGeneration) return;
           rawResponse += token;
           for (const sentence of chunker.push(token)) {
             const clean = cleanTextForSpeech(
@@ -3207,6 +3259,7 @@ export const jarvis = {
       /* ignore */
     }
     void stopWakeWordDetection();
+    geminiLive.disconnect();
     stopRecognition();
     ttsQueue.interrupt(false);
     if (typeof window !== "undefined" && "speechSynthesis" in window && window.speechSynthesis) {
@@ -3251,7 +3304,96 @@ export const jarvis = {
     }, MAX_LISTEN_MS);
   },
 
+  async startLive(overrideConfig?: Partial<LiveConfig>): Promise<boolean> {
+    await stopWakeWordDetection();
+    stopInterruptListener();
+    stopRecognition();
+    ttsQueue.interrupt(false);
+    await ensureBooted().catch(() => null);
+
+    geminiLive.registerCallbacks({
+      getSystemPrompt: () =>
+        _state.systemPrompt ||
+        buildJarvisSystemPrompt(_state.recentMemories, _state.sessionSummaries),
+      getSessionId: async () => {
+        if (!_state.currentSessionId) {
+          await startSession();
+        }
+        return _state.currentSessionId ?? "";
+      },
+      onUserTurn: (text) => {
+        const msg: JarvisMessage = {
+          id: crypto.randomUUID(),
+          role: "user",
+          content: text,
+          timestamp: Date.now(),
+          type: "text",
+        };
+        patch({ messages: [..._state.messages, msg], transcript: text });
+        if (_state.currentSessionId) {
+          saveMessage(_state.currentSessionId, "user", text, "conversation")
+            .then(() => updateSessionMessageCount(_state.currentSessionId!))
+            .catch(() => null);
+        }
+      },
+      onModelTurn: (text) => {
+        const msg: JarvisMessage = {
+          id: crypto.randomUUID(),
+          role: "jarvis",
+          content: text,
+          timestamp: Date.now(),
+          type: "text",
+        };
+        patch({ messages: [..._state.messages, msg] });
+        if (_state.currentSessionId) {
+          saveMessage(_state.currentSessionId, "assistant", text, "conversation")
+            .then(() => {
+              updateSessionMessageCount(_state.currentSessionId!).catch(() => null);
+              window.dispatchEvent(new CustomEvent("jarvis:history-refresh"));
+            })
+            .catch(() => null);
+        }
+      },
+      onToolExecuted: (toolName, result) => {
+        if (toolName === "save_memory" || toolName === "delete_memory" || toolName === "update_user_context") {
+          void refreshJarvisMemoryContext();
+        }
+        if (toolName === "create_task" && result.startsWith("TASK_CREATED_SUCCESS")) {
+          toast.success("Task added to Horizon", { duration: 2500 });
+        }
+      },
+      onHardStop: () => {
+        patch({ isAwake: false, transcript: "" });
+        transitionAudioState("idle", { isAwake: false, transcript: "" });
+        if (_state.enabled) {
+          setTimeout(() => void startWakeWordDetection(), 350);
+        }
+      },
+    });
+
+    patch({ isAwake: true, transcript: "" });
+    const ok = await geminiLive.connect(overrideConfig);
+    if (!ok) {
+      patch({ isAwake: false });
+      if (_state.enabled) void startWakeWordDetection();
+    }
+    return ok;
+  },
+
+  stopLive() {
+    geminiLive.disconnect();
+    patch({ isAwake: false, transcript: "" });
+    transitionAudioState("idle", { isAwake: false, transcript: "" });
+    if (_state.enabled) {
+      setTimeout(() => void startWakeWordDetection(), 350);
+    }
+  },
+
   async sendText(text: string) {
+    if (getGeminiLiveSnapshot().status === "connected") {
+      geminiLive.sendText(text);
+      return;
+    }
     stopRecognition();
     await handleCommand(text);
   },

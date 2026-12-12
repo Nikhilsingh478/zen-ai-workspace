@@ -90,7 +90,7 @@ const HTTP_ERRORS: Record<number, string> = {
 
 // ─── JARVIS Tool Definitions ──────────────────────────────────────────────────
 
-const JARVIS_TOOLS = [
+export const JARVIS_TOOLS = [
   {
     name: "create_task",
     description:
