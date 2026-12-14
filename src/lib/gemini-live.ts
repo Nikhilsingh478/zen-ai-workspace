@@ -236,6 +236,7 @@ class GeminiLiveManager {
   private intentionalClose = false;
   private resumeHandle: string | null = null;
   private modelIndex = 0;
+  private unsupportedFields = new Set<string>();
   private userSpeechEndedAt = 0;
   private firstAudioReceived = false;
 
@@ -297,19 +298,24 @@ class GeminiLiveManager {
     }
 
     this.intentionalClose = false;
+    this.unsupportedFields.clear();
     this.modelIndex = Math.max(0, LIVE_MODELS.indexOf(_state.config.model as (typeof LIVE_MODELS)[number]));
     return this.openSocket(apiKey, false);
   }
 
   private async openSocket(apiKey: string, isReconnect: boolean): Promise<boolean> {
     const model = LIVE_MODELS[this.modelIndex] ?? _state.config.model;
+    const useAlpha =
+      (_state.config.affectiveDialog && !this.unsupportedFields.has("enableAffectiveDialog")) ||
+      (_state.config.proactiveAudio && !this.unsupportedFields.has("proactivity"));
+    const apiVersion = useAlpha ? "v1alpha" : "v1beta";
     patch({
       status: isReconnect ? "reconnecting" : "connecting",
       error: null,
       activeModel: model,
     });
 
-    const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
+    const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.${apiVersion}.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
 
     try {
       const ws = new WebSocket(url);
@@ -362,6 +368,17 @@ class GeminiLiveManager {
               micActive: false,
             });
             finish(false);
+            return;
+          }
+
+          // If server rejected a specific unknown field in setup, strip it and retry immediately
+          const unknownMatch = /Unknown name "([^"]+)"/.exec(ev.reason || "");
+          if (unknownMatch && !this.unsupportedFields.has(unknownMatch[1])) {
+            const badField = unknownMatch[1];
+            this.unsupportedFields.add(badField);
+            console.warn(`[GeminiLive] Stripping unsupported field "${badField}" and retrying ${model}`);
+            const ok = await this.openSocket(apiKey, false);
+            finish(ok);
             return;
           }
 
@@ -420,21 +437,28 @@ class GeminiLiveManager {
       tools.push({ googleSearch: {} });
     }
 
-    const setupPayload: Record<string, unknown> = {
-      model,
-      generationConfig: {
-        responseModalities: ["AUDIO"],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: {
-              voiceName: cfg.voice,
-            },
+    const generationConfig: Record<string, unknown> = {
+      responseModalities: ["AUDIO"],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: cfg.voice,
           },
         },
-        thinkingConfig: {
-          thinkingBudget: THINKING_BUDGETS[cfg.thinkingLevel],
-        },
       },
+    };
+    if (!this.unsupportedFields.has("thinkingConfig")) {
+      generationConfig.thinkingConfig = {
+        thinkingBudget: THINKING_BUDGETS[cfg.thinkingLevel],
+      };
+    }
+    if (cfg.affectiveDialog && !this.unsupportedFields.has("enableAffectiveDialog")) {
+      generationConfig.enableAffectiveDialog = true;
+    }
+
+    const setupPayload: Record<string, unknown> = {
+      model,
+      generationConfig,
       systemInstruction: {
         parts: [{ text: systemPrompt }],
       },
@@ -447,10 +471,7 @@ class GeminiLiveManager {
       sessionResumption: this.resumeHandle ? { handle: this.resumeHandle } : {},
     };
 
-    if (cfg.affectiveDialog) {
-      setupPayload.enableAffectiveDialog = true;
-    }
-    if (cfg.proactiveAudio) {
+    if (cfg.proactiveAudio && !this.unsupportedFields.has("proactivity")) {
       setupPayload.proactivity = { proactiveAudio: true };
     }
 
